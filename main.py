@@ -2,7 +2,10 @@ import sys
 import json
 import time
 from collections import defaultdict, deque
+import argparse
+from geoip2.database import Reader
 from detect_threats import analyze_additional_threats
+
 
 WINDOW = 300 # 5 minute rolling window
 
@@ -45,9 +48,24 @@ def analyze_ip(events):
     # additional detection rules from detect_threats.py  
     detections.update(analyze_additional_threats(events))
 
+    tls_failure = defaultdict(int)
+    for event in events:
+        tls = event.get("tls")
+        target = event.get("id.resp_h")
+
+        if tls is not None and tls.get("established") is False and target:
+            tls_failure[target] += 1
+
+    for target, count in tls_failure.items():
+        if count >= 10:
+            detections[f"tls_handshake_failures:{target}"] = (
+                10,
+                f"{count} unsuccessful TLS handshakes to {target}"
+            )
+
     return detections
 
-def process_events(event):
+def process_events(event, now=None):
     ip = event.get("id.orig_h")
 
     if not ip:
@@ -71,6 +89,9 @@ def process_events(event):
 
     new_alerts = current - previous
 
+    if now is None:
+        now = time.time()
+
     if new_alerts:
         score = min(100, sum(weight for weight, _ in detections.values()))
 
@@ -86,7 +107,27 @@ def process_events(event):
     # Restore timestamps for rolling window
     connections[ip] = recent
 
+
+
+
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--conn-log")
+    parser.add_argument("--ssl-log")
+    parser.add_argument("--geo-db")
+    parser.add_argument("--server-ip")
+    parser.add_argument("--expected-countries", nargs="+", default=[])
+    args = parser.parse_args()
+
+    if args.geo_db:
+        if not (args.conn_log and args.server_ip and args.expected_countries):
+            parser.error("--geo-db requires --conn-log, --server-ip, and --expected-countries")
+
+        with Reader(args.geo_db) as geo_db:
+            replay_logs(
+
+            )
+        
     print("Beginning threat monitoring session...", flush=True)
 
     for line in sys.stdin:

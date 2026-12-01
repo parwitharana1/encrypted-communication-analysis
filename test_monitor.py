@@ -91,6 +91,15 @@ class DetectionTests(unittest.TestCase):
         self.assertNotIn("[ALERT]", result.stdout)
         self.assertNotIn("Error:", result.stdout)
 
+    def test_tls_handshake_failure_threshold(self):
+        events = [
+            {**connection(state="SF"), "tls": {"established": False}}
+            for _ in range(10)
+        ]
+        alert = "tls_handshake_failures:192.0.2.10"
+
+        self.assertNotIn(alert, analyze_ip(events[:9]))
+        self.assertIn(alert, analyze_ip(events))
 
 def http(uri, method="GET", **fields):
     return {"id.orig_h": "198.51.100.10", "id.resp_h": "192.0.2.10", "method": method, "uri": uri, **fields}
