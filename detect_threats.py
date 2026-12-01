@@ -432,3 +432,255 @@ def analyze_additional_threats(events):
             detections[rule_name] = result
 
     return detections
+
+# HTTPS and encrypted traffic detection
+
+HTTPS_PORTS = {443, 8443}
+TLS_WINDOW = 300
+
+
+def is_tls(event):
+    return (
+        "version" in event
+        and (
+            "cipher" in event
+            or "established" in event
+        )
+    )
+
+def correlate_tls_connections(events):
+
+    tls = {
+        e["uid"]: e
+        for e in events
+        if is_tls(e) and e.get("uid")
+    }
+
+    seen = set()
+
+    for e in events:
+
+        if not is_connection(e) or e.get("proto") != "tcp":
+            continue
+
+        uid = e.get("uid")
+        metadata = tls.get(uid, {})
+
+        services = str(
+            e.get("service", "")
+        ).lower().split(",")
+
+        # Require evidence of TLS encryption
+        if not metadata and not {"ssl", "tls"}.intersection(services):
+            continue
+
+        # Avoid counting the same connection twice
+        if uid and uid in seen:
+            continue
+
+        if uid:
+            seen.add(uid)
+
+        port = numeric(e.get("id.resp_p"))
+        alpn = metadata.get("next_protocol")
+
+        yield {
+            **e,
+            "tls": metadata,
+            "web_candidate": (
+                alpn in ("h2", "http/1.1")
+                or port in HTTPS_PORTS
+            )
+        }
+
+def tls_packet_metrics(event):
+
+    result = {}
+
+    for direction in ("orig", "resp"):
+
+        packets = numeric(
+            event.get(direction + "_pkts")
+        )
+
+        size = numeric(
+            event.get(direction + "_ip_bytes")
+        )
+
+        result[direction + "_mean_ip_size"] = (
+            size / packets
+            if packets > 0 and size > 0
+            else None
+        )
+
+    return result
+
+def detect_https_anomalies(events):
+
+    groups = defaultdict(list)
+
+    for e in correlate_tls_connections(events):
+
+        if e["web_candidate"]:
+
+            groups[(
+                e.get("id.orig_h"),
+                e.get("id.resp_h"),
+                e.get("id.resp_p")
+            )].append(e)
+
+    best = None
+
+    for (_, target, port), rows in groups.items():
+
+        reasons = []
+
+        # Check that byte counts are available
+        complete = [
+            e for e in rows
+            if all(
+                e.get(k) is not None
+                and str(e[k]).isdigit()
+                for k in ("orig_bytes", "resp_bytes")
+            )
+            and numeric(e.get("missed_bytes")) == 0
+        ]
+
+        sent = sum(
+            numeric(e["orig_bytes"])
+            for e in complete
+        )
+
+        received = sum(
+            numeric(e["resp_bytes"])
+            for e in complete
+        )
+
+        # Detect unusual outgoing data volume
+        if (
+            sent >= 10 * 1024**2
+            and sent >= 5 * max(received, 1)
+        ):
+            reasons.append(
+                f"outbound-heavy transfer "
+                f"({sent / 1024**2:.1f} MiB)"
+            )
+
+        # Detect unusual incoming data volume
+        if (
+            received >= 10 * 1024**2
+            and received >= 20 * max(sent, 1)
+        ):
+            reasons.append(
+                f"inbound-heavy transfer "
+                f"({received / 1024**2:.1f} MiB)"
+            )
+
+        # Detect repeated encrypted connections
+        times = sorted(
+            float(e["ts"])
+            for e in rows
+            if e.get("ts") is not None
+        )
+
+        left = 0
+        peak = 0
+
+        for right, t in enumerate(times):
+
+            while t - times[left] > 60:
+                left += 1
+
+            peak = max(peak, right - left + 1)
+
+        if peak >= 20:
+            reasons.append(
+                f"{peak} TLS connections within 60 seconds"
+            )
+
+        # Detect repeated small packet sizes
+        small = sum(
+            1 for e in rows
+            if numeric(e.get("orig_pkts")) >= 5
+            and numeric(e.get("resp_pkts")) >= 5
+            and all(
+                v is not None and v <= 200
+                for v in tls_packet_metrics(e).values()
+            )
+        )
+
+        if small >= 10:
+            reasons.append(
+                f"{small} connections with small "
+                f"mean IP packet sizes"
+            )
+
+        # Detect unsuccessful TLS handshakes
+        failed = sum(
+            e["tls"].get("established") is False
+            for e in rows
+        )
+
+        if failed >= 10:
+            reasons.append(
+                f"{failed} incomplete TLS handshakes"
+            )
+
+        # Detect TCP connection resets
+        resets = sum(
+            e.get("conn_state") in ("RSTO", "RSTR")
+            for e in rows
+        )
+
+        if resets >= 10:
+            reasons.append(
+                f"{resets} reset TCP connections"
+            )
+
+        # Require at least two suspicious indicators
+        if len(reasons) >= 2:
+
+            result = (
+                min(35, 10 * len(reasons)),
+                f"Suspicious encrypted web activity "
+                f"to {target}:{port}: "
+                + "; ".join(reasons)
+            )
+
+            if best is None or result[0] > best[0]:
+                best = result
+
+    return best
+
+
+def detect_legacy_tls(events):
+
+    for e in events:
+
+        if (
+            is_tls(e)
+            and e.get("established") is True
+            and e.get("version") in (
+                "SSLv2",
+                "SSLv3",
+                "TLSv10",
+                "TLSv11",
+                "TLSv1.0",
+                "TLSv1.1"
+            )
+        ):
+
+            return (
+                10,
+                f"Legacy TLS negotiated: "
+                f"{e['version']} to "
+                f"{e.get('id.resp_h')}; "
+                f"configuration risk"
+            )
+
+    return None
+
+DETECTION_RULES.update({
+    "https_anomalies": detect_https_anomalies,
+    "legacy_tls": detect_legacy_tls
+})
