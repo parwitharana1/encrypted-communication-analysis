@@ -2,6 +2,7 @@ import sys
 import json
 import time
 from collections import defaultdict, deque
+from detect_threats import analyze_additional_threats, numeric
 from detect_threats import analyze_additional_threats
 
 WINDOW = 300 # 5 minute rolling window
@@ -38,7 +39,10 @@ def analyze_ip(events):
     if len(hosts) >= 20:
         detections["host_scan"] = (29, f"contacted {len(hosts)} distinct hosts")
 
-    uploaded = sum(int(event.get("orig_bytes") or 0) for event in events)
+    uploaded = sum(
+    numeric(event.get("orig_bytes"))
+    for event in events
+    )
 
     if uploaded >= 100 * 1024 * 1024:
         detections["large_upload"] = (15, f"outbound volume: {uploaded / 1048576:.1f} MiB")

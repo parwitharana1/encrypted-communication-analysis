@@ -95,6 +95,93 @@ class DetectionTests(unittest.TestCase):
 def http(uri, method="GET", **fields):
     return {"id.orig_h": "198.51.100.10", "id.resp_h": "192.0.2.10", "method": method, "uri": uri, **fields}
 
+class TLSDetectionTests(unittest.TestCase):
+
+    # Generate simulated encrypted Zeek events
+    def sample(self, count=20):
+
+        events = []
+
+        for i in range(count):
+
+            uid = f"C{i}"
+
+            e = dict(
+                connection(port=8443, state="SF"),
+                uid=uid,
+                ts=1000+i,
+                orig_pkts=10,
+                resp_pkts=10,
+                orig_ip_bytes=1500,
+                resp_ip_bytes=1500,
+                orig_bytes=900,
+                resp_bytes=900
+            )
+
+            events.extend([
+                e,
+                dict(
+                    uid=uid,
+                    version="TLSv13",
+                    cipher="TLS_AES_128_GCM_SHA256",
+                    established=True
+                )
+            ])
+
+        return events
+
+    # Test correlation and suspicious HTTPS detection
+    def test_tls_join_and_anomaly(self):
+
+        result = analyze_ip(self.sample())
+
+        self.assertIn("https_anomalies", result)
+        self.assertNotIn("sql_injection", result)
+        self.assertNotIn("xss", result)
+
+    # Test normal encrypted traffic
+    def test_normal_tls(self):
+
+        self.assertNotIn(
+            "https_anomalies",
+            analyze_ip(self.sample(1))
+        )
+
+    # Ensure port 443 or 8443 alone is not enough
+    def test_port_alone(self):
+
+        self.assertNotIn(
+            "https_anomalies",
+            analyze_ip(self.sample()[::2])
+        )
+
+    # Test missing packet information
+    def test_missing_packet_fields(self):
+
+        events = self.sample()
+
+        for e in events:
+            e.pop("orig_ip_bytes", None)
+
+        self.assertNotIn(
+            "https_anomalies",
+            analyze_ip(events)
+        )
+
+    # Test outdated TLS versions
+    def test_legacy_tls(self):
+
+        self.assertIn(
+            "legacy_tls",
+            analyze_ip([
+                dict(
+                    version="TLSv10",
+                    cipher="example",
+                    established=True
+                )
+            ])
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
