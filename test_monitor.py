@@ -3,7 +3,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-
+from tempfile import TemporaryDirectory
 from main import analyze_ip
 
 
@@ -100,6 +100,41 @@ class DetectionTests(unittest.TestCase):
 
         self.assertNotIn(alert, analyze_ip(events[:9]))
         self.assertIn(alert, analyze_ip(events))
+
+    def test_conn_log(self):
+        limit = 1024**3
+        event = {
+            **connection(host="192.168.1.10", state="SF", sent=1000),
+            "ts": 1764547200, # sunday in Edmonton
+            "uid": "test-1",
+        }
+        main_path = Path(__file__).resolve().with_name("main.py")
+        with TemporaryDirectory() as directory:
+            log_path = Path(directory) / "conn.log"
+            for resp_bytes, expect_transfer in ((limit - 1, False), (limit,True)):
+                with self.subTest(resp_bytes=resp_bytes):
+                    event["resp_bytes"] = resp_bytes
+                    log_path.write_text(json.dumps(event) + "\n", encoding="utf-8")
+                    result = subprocess.run(
+                        [
+                            sys.executable,
+                            str(main_path),
+                            "--conn-log", str(log_path),
+                            "--server-ip", event["id.resp_h"],
+                            "--business-tz", "America/Edmonton",
+                            "--transfer-limit-gib", "1",
+                        ],
+                        text=True,
+                        capture_output=True,
+                    )
+                    
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("Off-hours connection", result.stdout)
+                    if expect_transfer:
+                        self.assertIn("Large session transfer (server to client)", result.stdout)
+                    else:
+                        self.assertNotIn("Large session transfer (server to client)", result.stdout)
+
 
 def http(uri, method="GET", **fields):
     return {"id.orig_h": "198.51.100.10", "id.resp_h": "192.0.2.10", "method": method, "uri": uri, **fields}

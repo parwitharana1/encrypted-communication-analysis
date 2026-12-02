@@ -4,7 +4,9 @@ import time
 from collections import defaultdict, deque
 import argparse
 from geoip2.database import Reader
+from zoneinfo import ZoneInfo
 from detect_threats import analyze_additional_threats
+from connection_checks import replay_logs
 
 
 WINDOW = 300 # 5 minute rolling window
@@ -71,7 +73,10 @@ def process_events(event, now=None):
     if not ip:
         return
 
-    now = float(event.get("ts", time.time())) # in case we want to analyze pcaps 
+    if now is None:
+        timestamp = event.get("ts")
+        now = float(timestamp) if timestamp is not None else time.time()
+
     recent = connections[ip]
 
     recent.append((now, event))
@@ -117,6 +122,8 @@ def main():
     parser.add_argument("--geo-db")
     parser.add_argument("--server-ip")
     parser.add_argument("--expected-countries", nargs="+", default=[])
+    parser.add_argument("--business-tz", default="UTC")
+    parser.add_argument("--transfer-limit-gib", type=int, default=100)
     args = parser.parse_args()
 
     if args.geo_db:
@@ -125,18 +132,34 @@ def main():
 
         with Reader(args.geo_db) as geo_db:
             replay_logs(
-
+                args.conn_log, 
+                args.ssl_log, 
+                process_event=process_events,
+                server_ip=args.server_ip,
+                business_tz=ZoneInfo(args.business_tz),
+                transfer_limit=args.transfer_limit_gib * 1024**3,
+                expected_countries={code.upper() for code in args.expected_countries},
             )
-        
-    print("Beginning threat monitoring session...", flush=True)
 
-    for line in sys.stdin:
-        try:
-            event = json.loads(line)
-            process_events(event)
-        except(json.JSONDecodeError, ValueError, TypeError) as e:
-            print(f"Error: {e}", flush=True)
-            continue
+    elif args.conn_log:
+        replay_logs(
+            args.conn_log, 
+            args.ssl_log, 
+            process_event=process_events,
+            server_ip=args.server_ip,
+            business_tz=ZoneInfo(args.business_tz),
+            transfer_limit=args.transfer_limit_gib * 1024**3)
+    else:
+        for line in sys.stdin:
+                if line.strip():
+                    try:
+                        event = json.loads(line)
+                        process_events(event)
+                    except(json.JSONDecodeError, ValueError, TypeError) as e:
+                        print(f"Error: {e}", flush=True)
+                        continue
+
+    
 
 if __name__ == "__main__":
     main()
