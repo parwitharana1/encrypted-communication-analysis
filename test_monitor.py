@@ -3,7 +3,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-
+from tempfile import TemporaryDirectory
 from main import analyze_ip
 
 
@@ -90,6 +90,50 @@ class DetectionTests(unittest.TestCase):
         result = subprocess.run([sys.executable, str(Path(__file__).with_name("main.py"))], input=json.dumps(http("/index.html", status_code=200))+"\n", text=True, capture_output=True, check=True)
         self.assertNotIn("[ALERT]", result.stdout)
         self.assertNotIn("Error:", result.stdout)
+
+    def test_tls_handshake_failure_threshold(self):
+        events = [
+            {**connection(state="SF"), "tls": {"established": False}}
+            for _ in range(10)
+        ]
+        alert = "tls_handshake_failures:192.0.2.10"
+
+        self.assertNotIn(alert, analyze_ip(events[:9]))
+        self.assertIn(alert, analyze_ip(events))
+
+    def test_conn_log(self):
+        limit = 1024**3
+        event = {
+            **connection(host="192.168.1.10", state="SF", sent=1000),
+            "ts": 1764547200, # sunday in Edmonton
+            "uid": "test-1",
+        }
+        main_path = Path(__file__).resolve().with_name("main.py")
+        with TemporaryDirectory() as directory:
+            log_path = Path(directory) / "conn.log"
+            for resp_bytes, expect_transfer in ((limit - 1, False), (limit,True)):
+                with self.subTest(resp_bytes=resp_bytes):
+                    event["resp_bytes"] = resp_bytes
+                    log_path.write_text(json.dumps(event) + "\n", encoding="utf-8")
+                    result = subprocess.run(
+                        [
+                            sys.executable,
+                            str(main_path),
+                            "--conn-log", str(log_path),
+                            "--server-ip", event["id.resp_h"],
+                            "--business-tz", "America/Edmonton",
+                            "--transfer-limit-gib", "1",
+                        ],
+                        text=True,
+                        capture_output=True,
+                    )
+                    
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("Off-hours connection", result.stdout)
+                    if expect_transfer:
+                        self.assertIn("Large session transfer (server to client)", result.stdout)
+                    else:
+                        self.assertNotIn("Large session transfer (server to client)", result.stdout)
 
 
 def http(uri, method="GET", **fields):
